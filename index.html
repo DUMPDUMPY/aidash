@@ -46,6 +46,7 @@ details.pool[open] .chev { transform:rotate(90deg); }
 .mlist li .mpct { color:var(--text); font-weight:bold; }
 .row.unknown .top .pct { color:var(--dim); font-weight:normal; }
 .errbox { color:var(--red); font-size:12px; padding:8px; background:rgba(248,81,73,.08); border-radius:6px; }
+.warnbox { color:var(--amber); font-size:11px; padding:7px 8px; background:rgba(210,153,34,.08); border-radius:6px; margin-bottom:10px; }
 .plan { font-size:11px; color:var(--dim); }
 footer { margin-top:20px; color:var(--dim); font-size:11px; display:flex; justify-content:space-between; }
 </style>
@@ -227,9 +228,11 @@ function render(data) {
     const body = p.status === "ok" && p.limits && p.limits.length
       ? p.limits.map(l => limitRow(l, now, p.provider, p.account, p.source)).join("")
       : `<div class="errbox">${esc(p.error || "no data")}</div>`;
+    const warning = p.warning ? `<div class="warnbox">⚠ ${esc(p.warning)}</div>` : "";
     return `
       <div class="card">
         <h2>${meta.icon} ${esc(p.provider)} ${account} ${source} ${plan} ${badge}</h2>
+        ${warning}
         ${body}
         ${resetBankHtml(p.resets)}
       </div>`;

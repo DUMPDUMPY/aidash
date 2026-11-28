@@ -69,7 +69,7 @@ Set these before running.
 - All provider objects contain:
   - `provider`
   - `status`
-  - optional `plan`, `email`, `account`
+  - optional `plan`, `email`, `account`, `warning`
   - `limits` array
 - `account` identifies a specific account; Claude defaults to direct one-account mode and can switch to read-only multi-account usage from `claude-swap list --json`. Each account has a separate provider object and history series.
 - Multi-account values follow claude-swap's adaptive per-account cache schedule; aidash's collection interval does not force cswap to poll Anthropic again.
@@ -81,7 +81,7 @@ Set these before running.
 - Codex limit `label` reflects the real window duration from `window_seconds` (`5-hour`, `Weekly`); unrecognized durations fall back to the API's raw `primary`/`secondary` names, so window reshuffles upstream cannot produce a wrong label.
 - Antigravity limit objects additionally carry:
   - `models`: list of model IDs in the quota pool
-  - rows with `"unknown": true` and `used_percent: null` mean the API returned no quota info
+  - rows with `"unknown": true` and `used_percent: null` mean the API returned no quota info or the quota summary was blocked (e.g. account verification); `warning` on the provider carries the reason
   - a row labeled `... — limit hit` means the pool is exhausted (5h window)
 - `any_error` in `/data.json` indicates any provider returned non-`ok`.
 

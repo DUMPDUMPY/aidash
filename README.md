@@ -55,11 +55,12 @@ An on-machine dashboard that pulls usage/credit usage data from multiple AI prov
 
 - Reads the local OAuth token from `~/.gemini/antigravity-cli/antigravity-oauth-token` (created by the `agy` CLI / Antigravity IDE login)
 - Queries the Gemini Cloud Code internal API via `/v1internal:retrieveUserQuotaSummary` for dual-window quotas (**5-hour** and **Weekly**) across both Gemini and 3rd-party (Claude + GPT) pools
-- Identifies as the Antigravity Hub client (`User-Agent: antigravity/hub/2.9.x`) and hits `daily-cloudcode-pa.googleapis.com` first — the live quota pool the `agy` CLI reads from; a plain `antigravity/<ver>` UA or the prod host alone serves a stale Gemini pool pinned at 100% remaining (refs: steipete/CodexBar#4102, decolua/9router#3891). Falls back to `cloudcode-pa.googleapis.com` on 403/404/5xx
-- Models sharing a quota pool (identical `remainingFraction`) collapse into one row (e.g. *Gemini pool ×17*); click to expand the model list
+- Identifies as the Antigravity Hub client (`User-Agent: antigravity/hub/3.0.0`) and hits `daily-cloudcode-pa.googleapis.com` first — the live quota pool the `agy` CLI reads from; a plain `antigravity/<ver>` UA or the prod host alone serves a stale Gemini pool pinned at 100% remaining (refs: steipete/CodexBar#4102, decolua/9router#3891). Falls back to `cloudcode-pa.googleapis.com` on 403/404/5xx
+- Models sharing a quota pool and family (identical `remainingFraction`) collapse into one row (e.g. *Gemini pool ×15*); click to expand the model list
 - Deprecated model aliases (from the API's `deprecatedModelIds`, e.g. `gemini-3.1-pro-high` → `gemini-pro-agent`) are merged so pools count real models, not aliases
-- Tiered models (`*-tiered`, e.g. `gemini-3.8-flash-tiered`) are normalized to their clean model name (`gemini-3.8-flash`); unnamed internal entries (`chat_*`, `tab_*`) are skipped
-- Robust quota extraction: any models unrepresented in `retrieveUserQuotaSummary` are automatically extracted from `fetchAvailableModels` `quotaInfo`
+- Tiered models (`*-tiered`, e.g. `gemini-3.8-flash-tiered` → `gemini-3.8-flash`, and `*-tiered-*`, e.g. `gemini-4-hydrogen-tiered-high` → `gemini-4-hydrogen-high`) are normalized to their clean model name; `*-disabled` placeholders and unnamed internal entries (`chat_*`, `tab_*`) are skipped
+- Robust quota extraction: models unrepresented in `retrieveUserQuotaSummary` are extracted from `fetchAvailableModels` `quotaInfo`; Gemini is the exception — when the summary is blocked its fallback pool is known to be stale, so the card shows a grey *Gemini — quota unavailable* row instead of a false 0%
+- If the Hub quota summary is blocked (e.g. `403 VALIDATION_REQUIRED` from Google account verification), the card shows an amber warning with the upstream reason, and the Claude + GPT buckets still come from the legacy quota view
 - A pool that hit its 5-hour limit shows as **100% — limit hit** with reset countdown
 - Models with no quota data yet are grouped into a grey *no quota data* row
 - Plan/tier badge (e.g. `g1-pro-tier`) via `loadCodeAssist`

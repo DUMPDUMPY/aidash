@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.4] - 2026-11-28
+
+### Changed
+
+- **Antigravity Hub User-Agent (`antigravity/hub/3.0.0`)** — updated `AG_UA` from `antigravity/hub/2.9.1` to `antigravity/hub/3.0.0` so `fetchAvailableModels` returns the Gemini 4 Hydrogen models (`gemini-4-hydrogen-{low,medium,high,xhigh}`).
+- **Antigravity model normalization** — `ag_normalize_model_id` now skips `*-disabled` placeholder models and strips infix `-tiered-` variants (e.g. `gemini-4-hydrogen-tiered-high` → `gemini-4-hydrogen-high`) so they deduplicate with the base models instead of inflating the Gemini pool.
+
+### Fixed
+
+- **Antigravity Gemini row disappeared** — when `retrieveUserQuotaSummary` was blocked with `403 VALIDATION_REQUIRED` (Google account verification required), the fallback grouped every model with the same `remainingFraction` into one row, so Gemini vanished inside `Claude + GPT + Gemini (5-hour)`. The fallback now groups by model family and always keeps a separate `Gemini — quota unavailable ×N` row.
+- The stale `fetchAvailableModels` Gemini `quotaInfo` (pinned at 100% remaining) is no longer shown as 0% used when the quota summary is unavailable; the Gemini row renders as `unknown` instead.
+- When the Hub view is blocked, Antigravity retries the quota summary with the legacy view (`antigravity/1.0.0`) to keep the Claude + GPT 5-hour/weekly buckets accurate. Legacy Gemini data is ignored because it lags.
+- Antigravity provider objects now include a `warning` string with the upstream reason; the dashboard shows it in an amber box above the quota rows.
+
 ## [1.4.3] - 2026-11-13
 
 ### Fixed

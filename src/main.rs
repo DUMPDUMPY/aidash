@@ -23,7 +23,10 @@ const CLAUDE_UA: &str = "claude-cli/2.1.323 (external, cli)";
 // A plain "antigravity/<ver>" UA gets served a stale/legacy quota pool; the
 // live pool (what the agy CLI /usage panel shows) requires the Hub client UA,
 // version >= 2.9 (see steipete/CodexBar#4102).
-const AG_UA: &str = "antigravity/hub/2.9.1 linux/amd64";
+const AG_UA: &str = "antigravity/hub/3.0.0 linux/amd64";
+// Fallback client id used only when the Hub view is blocked: the legacy quota
+// summary still serves the Claude + GPT buckets (never a trustworthy Gemini pool).
+const AG_LEGACY_UA: &str = "antigravity/1.0.0";
 const AG_CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 const AG_CLIENT_SECRET: &str = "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";
 const AG_BASE: &str = "https://cloudcode-pa.googleapis.com";
@@ -1206,42 +1209,97 @@ fn pool_label(names: &[String], reset: Option<i64>) -> String {
     }
 }
 
+fn ag_pool_family(name: &str) -> &'static str {
+    match model_family(name) {
+        "Gemini" => "gemini",
+        "Claude" | "GPT" => "3p",
+        _ => "other",
+    }
+}
+
+fn ag_family_label(fam: &str) -> &'static str {
+    match fam {
+        "gemini" => "Gemini",
+        "3p" => "Claude + GPT",
+        _ => "Other",
+    }
+}
+
 // ---------- Antigravity ----------
+async fn ag_post_at(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+    ua: &str,
+) -> Result<(u16, String), String> {
+    let r = client
+        .post(format!("{base}{path}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::USER_AGENT, ua)
+        .body(body.to_string())
+        .send()
+        .await
+        .map_err(|e| format!("send: {e}"))?;
+    let status = r.status().as_u16();
+    let body = r.text().await.map_err(|e| format!("read body: {e}"))?;
+    Ok::<(u16, String), String>((status, body))
+}
+
 async fn ag_post(
     client: &reqwest::Client,
     path: &str,
     token: &str,
     body: &str,
 ) -> Result<(u16, String), String> {
-    let post = |base: &str| {
-        let url = format!("{base}{path}");
-        async move {
-            let r = client
-                .post(url)
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::USER_AGENT, AG_UA)
-                .body(body.to_string())
-                .send()
-                .await
-                .map_err(|e| format!("send: {e}"))?;
-            let status = r.status().as_u16();
-            let body = r.text().await.map_err(|e| format!("read body: {e}"))?;
-            Ok::<(u16, String), String>((status, body))
-        }
-    };
     if let Ok(explicit) = std::env::var("ANTIGRAVITY_BASE_URL") {
-        return post(&explicit).await;
+        return ag_post_at(client, &explicit, path, token, body, AG_UA).await;
     }
     // Daily host first (live quota pool); fall back to prod on transport
     // error, 403/404 (host not serving this account/endpoint) or 5xx.
     // 401 returns as-is so the caller can refresh the token.
-    let res = post(AG_DAILY_BASE).await?;
+    let res = ag_post_at(client, AG_DAILY_BASE, path, token, body, AG_UA).await?;
     match res.0 {
         401 | 200 | 201 => Ok(res),
-        403 | 404 | 500..=599 => post(AG_BASE).await,
+        403 | 404 | 500..=599 => ag_post_at(client, AG_BASE, path, token, body, AG_UA).await,
         _ => Ok(res),
     }
+}
+
+fn ag_error_message(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(str::to_string))
+        .unwrap_or_else(|| body.chars().take(120).collect::<String>().trim().to_string())
+}
+
+// Returns (summary, primary error, used_legacy_view).
+// The Hub view is the only trustworthy Gemini source. When it is blocked
+// (e.g. 403 VALIDATION_REQUIRED) the legacy view still carries the 3p buckets,
+// but its Gemini pool is known to lag, so callers must ignore Gemini groups
+// from a legacy response.
+async fn ag_quota_summary(
+    client: &reqwest::Client,
+    token: &str,
+) -> (Option<Value>, Option<String>, bool) {
+    let path = "/v1internal:retrieveUserQuotaSummary";
+    let err = match ag_post(client, path, token, "{}").await {
+        Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
+            Ok(v) => return (Some(v), None, false),
+            Err(e) => format!("parse quota summary: {e}"),
+        },
+        Ok((status, body)) => format!("http {status}: {}", ag_error_message(&body)),
+        Err(e) => e,
+    };
+    let base = std::env::var("ANTIGRAVITY_BASE_URL").unwrap_or_else(|_| AG_DAILY_BASE.to_string());
+    if let Ok((200, body)) = ag_post_at(client, &base, path, token, "{}", AG_LEGACY_UA).await {
+        if let Ok(v) = serde_json::from_str::<Value>(&body) {
+            return (Some(v), Some(err), true);
+        }
+    }
+    (None, Some(err), false)
 }
 
 async fn ag_refresh(client: &reqwest::Client, refresh: &str) -> Result<String, String> {
@@ -1263,6 +1321,25 @@ async fn ag_refresh(client: &reqwest::Client, refresh: &str) -> Result<String, S
         .and_then(|t| t.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| "refresh failed".into())
+}
+
+fn ag_normalize_model_id(name: &str, info: &Value) -> Option<String> {
+    if name.ends_with("-disabled") {
+        return None;
+    }
+    let is_tiered = name.ends_with("-tiered") || name.contains("-tiered-");
+    let has_display = info
+        .get("displayName")
+        .and_then(|d| d.as_str())
+        .is_some_and(|d| !d.is_empty());
+    if !is_tiered && !has_display {
+        return None; // skip internal/unnamed entries (chat_*, tab_*)
+    }
+    Some(
+        name.strip_suffix("-tiered")
+            .map(str::to_string)
+            .unwrap_or_else(|| name.replace("-tiered-", "-")),
+    )
 }
 
 async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
@@ -1365,16 +1442,10 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
     let mut other_models = Vec::new();
     if let Some(models) = mv.get("models").and_then(|m| m.as_object()) {
         for (name, info) in models {
-            let is_tiered = name.ends_with("-tiered");
-            if !is_tiered && info.get("displayName").and_then(|d| d.as_str()).map_or(true, |d| d.is_empty()) {
-                continue; // skip internal/unnamed entries (chat_*, tab_*)
-            }
-            let clean_name = if is_tiered {
-                name.strip_suffix("-tiered").unwrap_or(name)
-            } else {
-                name
+            let Some(clean_name) = ag_normalize_model_id(name, info) else {
+                continue;
             };
-            let cname = canonical(clean_name);
+            let cname = canonical(&clean_name);
             let fam = model_family(&cname);
             if fam == "Gemini" {
                 if !gemini_models.contains(&cname) {
@@ -1396,85 +1467,95 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
     other_models.sort();
 
     let mut limits: Vec<Value> = Vec::new();
+    let mut gemini_summary = false;
 
-    // Prefer retrieveUserQuotaSummary: provides per-window 5h and weekly quota buckets
-    if let Ok((qs, qb)) = ag_post(client, "/v1internal:retrieveUserQuotaSummary", &token, "{}").await {
-        if qs == 200 {
-            if let Ok(qv) = serde_json::from_str::<Value>(&qb) {
-                if let Some(groups) = qv.get("groups").and_then(|g| g.as_array()) {
-                    let mut sorted_groups = groups.clone();
-                    sorted_groups.sort_by_key(|g| {
-                        let name = g.get("displayName").and_then(|d| d.as_str()).unwrap_or("").to_lowercase();
-                        if name.contains("gemini") {
-                            0
-                        } else if name.contains("claude") || name.contains("gpt") {
-                            1
-                        } else {
-                            2
+    // Prefer retrieveUserQuotaSummary: provides per-window 5h and weekly quota
+    // buckets. A blocked Hub view (e.g. 403 VALIDATION_REQUIRED) falls back to
+    // the legacy view for the 3p buckets; its Gemini pool is stale and ignored.
+    let (quota, quota_err, quota_legacy) = ag_quota_summary(client, &token).await;
+    if let Some(qv) = quota {
+        if let Some(groups) = qv.get("groups").and_then(|g| g.as_array()) {
+            let mut sorted_groups = groups.clone();
+            sorted_groups.sort_by_key(|g| {
+                let name = g.get("displayName").and_then(|d| d.as_str()).unwrap_or("").to_lowercase();
+                if name.contains("gemini") {
+                    0
+                } else if name.contains("claude") || name.contains("gpt") {
+                    1
+                } else {
+                    2
+                }
+            });
+
+            for group in sorted_groups {
+                let gname = group.get("displayName").and_then(|d| d.as_str()).unwrap_or("");
+                let gname_lower = gname.to_lowercase();
+                let is_gemini = gname_lower.contains("gemini");
+                if is_gemini && quota_legacy {
+                    continue;
+                }
+
+                let (fam, gmodels) = if is_gemini {
+                    ("Gemini", &gemini_models)
+                } else if gname_lower.contains("claude") || gname_lower.contains("gpt") {
+                    ("Claude + GPT", &claude_gpt_models)
+                } else {
+                    (gname, &other_models)
+                };
+                if gmodels.is_empty() {
+                    continue;
+                }
+
+                if let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) {
+                    let mut sorted_buckets = buckets.clone();
+                    sorted_buckets.sort_by_key(|b| {
+                        let w = b.get("window").and_then(|w| w.as_str()).unwrap_or("");
+                        match w {
+                            "5h" => 0,
+                            "weekly" => 1,
+                            _ => 2,
                         }
                     });
 
-                    for group in sorted_groups {
-                        let gname = group.get("displayName").and_then(|d| d.as_str()).unwrap_or("");
-                        let gname_lower = gname.to_lowercase();
-
-                        let (fam, gmodels) = if gname_lower.contains("gemini") {
-                            ("Gemini", &gemini_models)
-                        } else if gname_lower.contains("claude") || gname_lower.contains("gpt") {
-                            ("Claude + GPT", &claude_gpt_models)
-                        } else {
-                            (gname, &other_models)
+                    for b in sorted_buckets {
+                        let window = b.get("window").and_then(|w| w.as_str()).unwrap_or("");
+                        let (win_label, win_secs) = match window {
+                            "5h" => ("5-hour", Some(18000)),
+                            "weekly" => ("Weekly", Some(604800)),
+                            _ => (window, None),
                         };
 
-                        if let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) {
-                            let mut sorted_buckets = buckets.clone();
-                            sorted_buckets.sort_by_key(|b| {
-                                let w = b.get("window").and_then(|w| w.as_str()).unwrap_or("");
-                                match w {
-                                    "5h" => 0,
-                                    "weekly" => 1,
-                                    _ => 2,
-                                }
-                            });
+                        let label = if gmodels.len() > 1 {
+                            format!("{fam} ({win_label}) pool ×{}", gmodels.len())
+                        } else {
+                            format!("{fam} ({win_label})")
+                        };
 
-                            for b in sorted_buckets {
-                                let window = b.get("window").and_then(|w| w.as_str()).unwrap_or("");
-                                let (win_label, win_secs) = match window {
-                                    "5h" => ("5-hour", Some(18000)),
-                                    "weekly" => ("Weekly", Some(604800)),
-                                    _ => (window, None),
-                                };
-
-                                let label = if gmodels.len() > 1 {
-                                    format!("{fam} ({win_label}) pool ×{}", gmodels.len())
-                                } else {
-                                    format!("{fam} ({win_label})")
-                                };
-
-                                let rem_opt = b.get("remainingFraction").and_then(|f| f.as_f64());
-                                let (pct, rem_pct) = match rem_opt {
-                                    Some(rem) => {
-                                        let p = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
-                                        (p, (100.0 - p).max(0.0))
-                                    }
-                                    None => (100.0, 0.0),
-                                };
-
-                                let resets_at = b
-                                    .get("resetTime")
-                                    .and_then(|t| t.as_str())
-                                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                                    .map(|dt| dt.timestamp() as f64);
-
-                                limits.push(json!({
-                                    "label": label,
-                                    "models": gmodels,
-                                    "used_percent": pct,
-                                    "remaining_percent": rem_pct,
-                                    "resets_at": resets_at,
-                                    "window_seconds": win_secs,
-                                }));
+                        let rem_opt = b.get("remainingFraction").and_then(|f| f.as_f64());
+                        let (pct, rem_pct) = match rem_opt {
+                            Some(rem) => {
+                                let p = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
+                                (p, (100.0 - p).max(0.0))
                             }
+                            None => (100.0, 0.0),
+                        };
+
+                        let resets_at = b
+                            .get("resetTime")
+                            .and_then(|t| t.as_str())
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.timestamp() as f64);
+
+                        limits.push(json!({
+                            "label": label,
+                            "models": gmodels,
+                            "used_percent": pct,
+                            "remaining_percent": rem_pct,
+                            "resets_at": resets_at,
+                            "window_seconds": win_secs,
+                        }));
+                        if is_gemini {
+                            gemini_summary = true;
                         }
                     }
                 }
@@ -1490,33 +1571,53 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
         .filter_map(|v| v.as_str().map(|s| s.to_string()))
         .collect();
 
-    // Group any models not covered by retrieveUserQuotaSummary (e.g. Gemini 1P models)
-    // using quotaInfo from fetchAvailableModels
-    let mut pools: std::collections::HashMap<u64, (Vec<String>, Option<i64>)> =
-        std::collections::HashMap::new();
-    let mut unknown: Vec<String> = Vec::new();
-    let mut exhausted: Vec<String> = Vec::new();
-    let mut exhausted_reset: Option<i64> = None;
+    // Group any models not covered by retrieveUserQuotaSummary using quotaInfo
+    // from fetchAvailableModels. Group by family as well: the API can report one
+    // identical bucket for every model, which must not merge Gemini into a
+    // Claude + GPT row.
+    let mut pools: std::collections::BTreeMap<(&'static str, u64), (Vec<String>, Option<i64>)> =
+        std::collections::BTreeMap::new();
+    let mut unknown: std::collections::BTreeMap<&'static str, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut exhausted: std::collections::BTreeMap<&'static str, (Vec<String>, Option<i64>)> =
+        std::collections::BTreeMap::new();
+    let mut gemini_unavailable: Vec<String> = Vec::new();
+    let mut gemini_reset: Option<i64> = None;
     if let Some(models) = mv.get("models").and_then(|m| m.as_object()) {
         for (name, info) in models {
-            let is_tiered = name.ends_with("-tiered");
-            if !is_tiered && info.get("displayName").and_then(|d| d.as_str()).map_or(true, |d| d.is_empty()) {
-                continue; // skip internal/unnamed entries (chat_*, tab_*)
-            }
-            let clean_name = if is_tiered {
-                name.strip_suffix("-tiered").unwrap_or(name)
-            } else {
-                name
+            let Some(clean_name) = ag_normalize_model_id(name, info) else {
+                continue;
             };
-            let cname = canonical(clean_name);
+            let cname = canonical(&clean_name);
             if covered_models.contains(&cname) {
                 continue;
             }
-            let qi = match info.get("quotaInfo") {
-                Some(q) if !q.is_null() => q,
-                _ => {
-                    if !unknown.contains(&cname) {
-                        unknown.push(cname);
+            let fam = ag_pool_family(&cname);
+            let qi = info.get("quotaInfo").filter(|q| !q.is_null());
+            let reset = qi
+                .and_then(|q| q.get("resetTime"))
+                .and_then(|t| t.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp());
+
+            // fetchAvailableModels serves a stale Gemini pool. Without a Gemini
+            // group in the summary, show Gemini as unknown instead of 0% used.
+            if fam == "gemini" && !gemini_summary {
+                if !gemini_unavailable.contains(&cname) {
+                    gemini_unavailable.push(cname);
+                }
+                if reset.is_some() {
+                    gemini_reset = reset;
+                }
+                continue;
+            }
+
+            let qi = match qi {
+                Some(q) => q,
+                None => {
+                    let names = unknown.entry(fam).or_default();
+                    if !names.contains(&cname) {
+                        names.push(cname);
                     }
                     continue;
                 }
@@ -1524,26 +1625,17 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
             let rem = match qi.get("remainingFraction").and_then(|f| f.as_f64()) {
                 Some(r) => r,
                 None => {
-                    if !exhausted.contains(&cname) {
-                        exhausted.push(cname);
+                    let entry = exhausted.entry(fam).or_default();
+                    if !entry.0.contains(&cname) {
+                        entry.0.push(cname);
                     }
-                    let reset = qi
-                        .get("resetTime")
-                        .and_then(|t| t.as_str())
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.timestamp());
-                    if let Some(r) = reset {
-                        exhausted_reset = Some(r);
+                    if reset.is_some() {
+                        entry.1 = reset;
                     }
                     continue;
                 }
             };
-            let reset = qi
-                .get("resetTime")
-                .and_then(|t| t.as_str())
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.timestamp());
-            let entry = pools.entry(rem.to_bits()).or_default();
+            let entry = pools.entry((fam, rem.to_bits())).or_default();
             if !entry.0.contains(&cname) {
                 entry.0.push(cname);
             }
@@ -1554,7 +1646,7 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
     }
     let mut fallback_limits: Vec<Value> = pools
         .into_iter()
-        .map(|(bits, (mut names, reset))| {
+        .map(|((_fam, bits), (mut names, reset))| {
             names.sort();
             let rem = f64::from_bits(bits);
             let pct = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
@@ -1579,24 +1671,44 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
         let bv = b.get("used_percent").and_then(|x| x.as_f64()).unwrap_or(0.0);
         bv.partial_cmp(&av).unwrap_or(std::cmp::Ordering::Equal)
     });
-    if !exhausted.is_empty() {
-        exhausted.sort();
-        let label = pool_label(&exhausted, exhausted_reset);
+    for (_fam, (mut names, reset)) in exhausted {
+        names.sort();
+        let label = pool_label(&names, reset);
         fallback_limits.push(json!({
             "label": format!("{label} — limit hit"),
-            "models": exhausted,
+            "models": names,
             "used_percent": 100.0,
             "remaining_percent": 0.0,
-            "resets_at": exhausted_reset.map(|r| r as f64),
+            "resets_at": reset.map(|r| r as f64),
         }));
     }
-    if !unknown.is_empty() {
-        unknown.sort();
+    for (fam, mut names) in unknown {
+        names.sort();
         fallback_limits.push(json!({
-            "label": format!("no quota data ×{}", unknown.len()),
-            "models": unknown,
+            "label": format!("{} — no quota data ×{}", ag_family_label(fam), names.len()),
+            "models": names,
             "unknown": true,
             "used_percent": null,
+        }));
+    }
+    let warning = if !gemini_unavailable.is_empty() {
+        Some(match &quota_err {
+            Some(e) => format!("Gemini quota unavailable ({e})"),
+            None => "Gemini quota group not returned by API".to_string(),
+        })
+    } else {
+        quota_err
+            .as_ref()
+            .map(|e| format!("quota summary unavailable ({e}); using model quota fallback"))
+    };
+    if !gemini_unavailable.is_empty() {
+        gemini_unavailable.sort();
+        fallback_limits.push(json!({
+            "label": format!("Gemini — quota unavailable ×{}", gemini_unavailable.len()),
+            "models": gemini_unavailable,
+            "unknown": true,
+            "used_percent": null,
+            "resets_at": gemini_reset.map(|r| r as f64),
         }));
     }
 
@@ -1626,7 +1738,11 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
     if limits.is_empty() {
         return err("no models with quota returned".into());
     }
-    json!({"provider":"antigravity","status":"ok","plan":plan,"limits":limits})
+    let mut out = json!({"provider":"antigravity","status":"ok","plan":plan,"limits":limits});
+    if let Some(w) = warning {
+        out["warning"] = json!(w);
+    }
+    out
 }
 
 // ---------- Muse Code (Meta) ----------
@@ -2051,5 +2167,36 @@ mod tests {
         assert_eq!(rows[1]["status"], "error");
         assert_eq!(rows[1]["active"], true);
         assert!(rows[1]["error"].as_str().unwrap().contains("token expired"));
+    }
+
+    #[test]
+    fn antigravity_pool_family_separates_gemini_from_3p() {
+        assert_eq!(ag_pool_family("gemini-3.8-flash"), "gemini");
+        assert_eq!(ag_pool_family("claude-opus-4-6-thinking"), "3p");
+        assert_eq!(ag_pool_family("gpt-oss-120b-medium"), "3p");
+        assert_eq!(ag_pool_family("some-model"), "other");
+        assert_eq!(ag_family_label("gemini"), "Gemini");
+        assert_eq!(ag_family_label("3p"), "Claude + GPT");
+    }
+
+    #[test]
+    fn antigravity_normalize_model_id_filters_and_strips_tiered() {
+        let named = json!({"displayName": "Gemini 4 Hydrogen (High)"});
+        let empty = json!({"displayName": ""});
+        assert_eq!(ag_normalize_model_id("gemini-4-hydrogen-high", &named).as_deref(), Some("gemini-4-hydrogen-high"));
+        assert_eq!(ag_normalize_model_id("gemini-4-hydrogen-tiered-high", &named).as_deref(), Some("gemini-4-hydrogen-high"));
+        assert_eq!(ag_normalize_model_id("gemini-3.8-flash-tiered", &empty).as_deref(), Some("gemini-3.8-flash"));
+        assert_eq!(ag_normalize_model_id("gemini-4-argon-disabled", &named), None);
+        assert_eq!(ag_normalize_model_id("tab_flash_lite_preview", &empty), None);
+        assert_eq!(ag_normalize_model_id("gemini-4-hydrogen-sonar", &empty), None);
+    }
+
+    #[test]
+    fn antigravity_error_message_prefers_api_error() {
+        assert_eq!(
+            ag_error_message(r#"{"error":{"message":"Verify your account to continue."}}"#),
+            "Verify your account to continue."
+        );
+        assert_eq!(ag_error_message("plain body"), "plain body");
     }
 }
