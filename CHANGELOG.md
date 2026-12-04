@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5.0] - 2026-12-04
+
+### Fixed
+
+- **Antigravity free-tier shows Gemini quota** — `retrieveUserQuotaSummary` was called with an empty body, which the server answers with `403 SUBSCRIPTION_REQUIRED` for free-tier accounts, leaving the Gemini row stuck at `quota unavailable`. The agy CLI sends the account's Cloud Code project in the body; aidash now reads `cloudaicompanionProject` from `loadCodeAssist` and sends `{"project": ...}`. Numbers and reset time now match `agy usage`. An empty body is retried when the project-scoped call fails.
+- The legacy-view retry of the quota summary is skipped when the error is `SUBSCRIPTION_REQUIRED`; it always returns the same 403.
+- The model-list fallback no longer shows free-tier Gemini `quotaInfo` as usage: it stays at 100% remaining with a rolling reset time even after real usage, so it is not a live source.
+
+### Changed
+
+- Antigravity model-list fallback pools are keyed by reset window too, so models with the same `remainingFraction` in different windows no longer merge into one row with an arbitrary reset time.
+
 ## [1.4.4] - 2026-11-28
 
 ### Changed

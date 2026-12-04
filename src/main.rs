@@ -1173,14 +1173,18 @@ fn model_family(name: &str) -> &'static str {
     }
 }
 
+// Window a reset time belongs to; also used to keep pools apart.
+fn ag_reset_window(reset: i64) -> &'static str {
+    if reset - Utc::now().timestamp() > 20000 {
+        "Weekly"
+    } else {
+        "5-hour"
+    }
+}
+
 fn pool_window(names: &[String], reset: Option<i64>) -> &'static str {
     if let Some(r) = reset {
-        let now = Utc::now().timestamp();
-        if r - now > 20000 {
-            return "Weekly";
-        } else {
-            return "5-hour";
-        }
+        return ag_reset_window(r);
     }
     let has_3rd_party = names.iter().any(|n| {
         let l = n.to_lowercase();
@@ -1275,24 +1279,47 @@ fn ag_error_message(body: &str) -> String {
         .unwrap_or_else(|| body.chars().take(120).collect::<String>().trim().to_string())
 }
 
+// The quota summary is subscription-gated: free-tier accounts get
+// 403 SUBSCRIPTION_REQUIRED (#3501) on every client view and host.
+fn ag_needs_subscription(err: &str) -> bool {
+    err.contains("SUBSCRIPTION_REQUIRED") || err.contains("#3501")
+}
+
 // Returns (summary, primary error, used_legacy_view).
 // The Hub view is the only trustworthy Gemini source. When it is blocked
 // (e.g. 403 VALIDATION_REQUIRED) the legacy view still carries the 3p buckets,
 // but its Gemini pool is known to lag, so callers must ignore Gemini groups
 // from a legacy response.
+//
+// `project` is the account's Cloud Code project from loadCodeAssist. The agy
+// CLI sends it in the body; without it the RPC is subscription-gated and
+// free-tier accounts get 403 SUBSCRIPTION_REQUIRED. An empty body is retried
+// only when the project-scoped call fails.
 async fn ag_quota_summary(
     client: &reqwest::Client,
     token: &str,
+    project: Option<&str>,
 ) -> (Option<Value>, Option<String>, bool) {
     let path = "/v1internal:retrieveUserQuotaSummary";
-    let err = match ag_post(client, path, token, "{}").await {
-        Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
-            Ok(v) => return (Some(v), None, false),
-            Err(e) => format!("parse quota summary: {e}"),
-        },
-        Ok((status, body)) => format!("http {status}: {}", ag_error_message(&body)),
-        Err(e) => e,
-    };
+    let mut bodies = vec![project.map_or("{}".to_string(), |p| json!({"project": p}).to_string())];
+    if project.is_some() {
+        bodies.push("{}".to_string());
+    }
+    let mut err = String::new();
+    for body in &bodies {
+        err = match ag_post(client, path, token, body).await {
+            Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
+                Ok(v) => return (Some(v), None, false),
+                Err(e) => format!("parse quota summary: {e}"),
+            },
+            Ok((status, body)) => format!("http {status}: {}", ag_error_message(&body)),
+            Err(e) => e,
+        };
+    }
+    // No client view can serve an account without a subscription.
+    if ag_needs_subscription(&err) {
+        return (None, Some(err), false);
+    }
     let base = std::env::var("ANTIGRAVITY_BASE_URL").unwrap_or_else(|_| AG_DAILY_BASE.to_string());
     if let Ok((200, body)) = ag_post_at(client, &base, path, token, "{}", AG_LEGACY_UA).await {
         if let Ok(v) = serde_json::from_str::<Value>(&body) {
@@ -1395,8 +1422,9 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
         Err(e) => return err(format!("parse models: {e}")),
     };
 
-    // plan/tier via loadCodeAssist (best-effort; ignore failures)
+    // plan/tier and Cloud Code project via loadCodeAssist (best-effort; ignore failures)
     let mut plan = Value::Null;
+    let mut project: Option<String> = None;
     if let Ok((s, b)) = ag_post(
         client,
         "/v1internal:loadCodeAssist",
@@ -1412,6 +1440,11 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
                     .or_else(|| lv.pointer("/currentTier/id"))
                     .cloned()
                     .unwrap_or(Value::Null);
+                project = lv
+                    .pointer("/cloudaicompanionProject")
+                    .and_then(|p| p.as_str())
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string);
             }
         }
     }
@@ -1472,7 +1505,8 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
     // Prefer retrieveUserQuotaSummary: provides per-window 5h and weekly quota
     // buckets. A blocked Hub view (e.g. 403 VALIDATION_REQUIRED) falls back to
     // the legacy view for the 3p buckets; its Gemini pool is stale and ignored.
-    let (quota, quota_err, quota_legacy) = ag_quota_summary(client, &token).await;
+    let (quota, quota_err, quota_legacy) =
+        ag_quota_summary(client, &token, project.as_deref()).await;
     if let Some(qv) = quota {
         if let Some(groups) = qv.get("groups").and_then(|g| g.as_array()) {
             let mut sorted_groups = groups.clone();
@@ -1575,7 +1609,7 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
     // from fetchAvailableModels. Group by family as well: the API can report one
     // identical bucket for every model, which must not merge Gemini into a
     // Claude + GPT row.
-    let mut pools: std::collections::BTreeMap<(&'static str, u64), (Vec<String>, Option<i64>)> =
+    let mut pools: std::collections::BTreeMap<(&'static str, u64, &'static str), (Vec<String>, Option<i64>)> =
         std::collections::BTreeMap::new();
     let mut unknown: std::collections::BTreeMap<&'static str, Vec<String>> =
         std::collections::BTreeMap::new();
@@ -1635,7 +1669,9 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
                     continue;
                 }
             };
-            let entry = pools.entry((fam, rem.to_bits())).or_default();
+            // Same fraction in two windows is two pools, each with its own reset.
+            let win = reset.map_or("none", ag_reset_window);
+            let entry = pools.entry((fam, rem.to_bits(), win)).or_default();
             if !entry.0.contains(&cname) {
                 entry.0.push(cname);
             }
@@ -1646,7 +1682,7 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
     }
     let mut fallback_limits: Vec<Value> = pools
         .into_iter()
-        .map(|((_fam, bits), (mut names, reset))| {
+        .map(|((_fam, bits, _win), (mut names, reset))| {
             names.sort();
             let rem = f64::from_bits(bits);
             let pct = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
@@ -2189,6 +2225,14 @@ mod tests {
         assert_eq!(ag_normalize_model_id("gemini-4-argon-disabled", &named), None);
         assert_eq!(ag_normalize_model_id("tab_flash_lite_preview", &empty), None);
         assert_eq!(ag_normalize_model_id("gemini-4-hydrogen-sonar", &empty), None);
+    }
+
+    #[test]
+    fn antigravity_detects_subscription_gated_summary() {
+        let gated = "http 403: You do not have a valid license of this product. Please contact your administrator to request a license. (#3501)";
+        assert!(ag_needs_subscription(gated));
+        assert!(!ag_needs_subscription("http 403: Verify your account to continue."));
+        assert!(!ag_needs_subscription("send: timed out"));
     }
 
     #[test]

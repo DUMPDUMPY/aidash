@@ -83,6 +83,7 @@ Set these before running.
   - `models`: list of model IDs in the quota pool
   - rows with `"unknown": true` and `used_percent: null` mean the API returned no quota info or the quota summary was blocked (e.g. account verification); `warning` on the provider carries the reason
   - a row labeled `... — limit hit` means the pool is exhausted (5h window)
+  - `retrieveUserQuotaSummary` is called with the account's `cloudaicompanionProject` (from `loadCodeAssist`) in the body; without it free-tier accounts get `403 SUBSCRIPTION_REQUIRED`. The `quotaInfo` in `fetchAvailableModels` is not a live source for free-tier (pinned at 100% remaining)
 - `any_error` in `/data.json` indicates any provider returned non-`ok`.
 
 ## Safety and secrets
