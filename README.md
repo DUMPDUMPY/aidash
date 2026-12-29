@@ -53,19 +53,18 @@ An on-machine dashboard that pulls usage/credit usage data from multiple AI prov
 
 ### Antigravity (Google)
 
-- Reads the local OAuth token from `~/.gemini/antigravity-cli/antigravity-oauth-token` (created by the `agy` CLI / Antigravity IDE login)
-- Queries the Gemini Cloud Code internal API via `/v1internal:retrieveUserQuotaSummary` for dual-window quotas (**5-hour** and **Weekly**) across both Gemini and 3rd-party (Claude + GPT) pools
-- Identifies as the Antigravity Hub client (`User-Agent: antigravity/hub/3.0.0`) and hits `daily-cloudcode-pa.googleapis.com` first — the live quota pool the `agy` CLI reads from; a plain `antigravity/<ver>` UA or the prod host alone serves a stale Gemini pool pinned at 100% remaining (refs: steipete/CodexBar#4102, decolua/9router#3891). Falls back to `cloudcode-pa.googleapis.com` on 403/404/5xx
-- Models sharing a quota pool and family (identical `remainingFraction`) collapse into one row (e.g. *Gemini pool ×15*); click to expand the model list
-- Deprecated model aliases (from the API's `deprecatedModelIds`, e.g. `gemini-3.1-pro-high` → `gemini-pro-agent`) are merged so pools count real models, not aliases
-- Tiered models (`*-tiered`, e.g. `gemini-3.8-flash-tiered` → `gemini-3.8-flash`, and `*-tiered-*`, e.g. `gemini-4-hydrogen-tiered-high` → `gemini-4-hydrogen-high`) are normalized to their clean model name; `*-disabled` placeholders and unnamed internal entries (`chat_*`, `tab_*`) are skipped
-- Robust quota extraction: models unrepresented in `retrieveUserQuotaSummary` are extracted from `fetchAvailableModels` `quotaInfo`; when the summary is blocked for a paid account the Gemini fallback pool is known to be stale, so the card shows a grey *Gemini — quota unavailable* row instead of a false 0%. The quota summary request carries the account's `cloudaicompanionProject`, which free-tier accounts need (without it the API answers `403 SUBSCRIPTION_REQUIRED`)
-- If the Hub quota summary is blocked (e.g. `403 VALIDATION_REQUIRED` from Google account verification), the card shows an amber warning with the upstream reason, and the Claude + GPT buckets still come from the legacy quota view
-- A pool that hit its 5-hour limit shows as **100% — limit hit** with reset countdown
-- Models with no quota data yet are grouped into a grey *no quota data* row
-- Plan/tier badge (e.g. `g1-pro-tier`) via `loadCodeAssist`
-- Auto-refreshes the OAuth token on 401 (read-only; never writes back to the token file)
-- Override token path with `ANTIGRAVITY_TOKEN_FILE`, API base URL with `ANTIGRAVITY_BASE_URL` (default: `https://daily-cloudcode-pa.googleapis.com` first, fallback `https://cloudcode-pa.googleapis.com`)
+- Prefers the official **`agy usage --json`** subcommand (20s timeout, passive metadata query with zero LLM tokens consumed) when `agy` is installed and `ANTIGRAVITY_BASE_URL` is not set. This matches the CLI's live quota pool and plan-specific windows (e.g. Starter/free-tier single **Weekly** bar covering *Gemini Helium* and *Gemini Hydrogen*)
+- Sets `"source": "agy"` on the provider card when collected via the CLI; `plan` stays `null` because `agy usage --json` does not include the tier string
+- Override the executable with `AGY_BIN` (auto-detected under `$HOME/.local/bin` or `PATH`; set empty to disable CLI polling and use the HTTP collector directly)
+- **HTTP fallback** (used when `agy` is missing, fails, or `ANTIGRAVITY_BASE_URL` is pinned):
+  - Reads the local OAuth token from `~/.gemini/antigravity-cli/antigravity-oauth-token-unified`, falling back to `antigravity-oauth-token` (override with `ANTIGRAVITY_TOKEN_FILE`)
+  - Queries the Gemini Cloud Code internal API via `/v1internal:retrieveUserQuotaSummary` for dual-window quotas (**5-hour** and **Weekly**) across Gemini and 3rd-party (Claude + GPT) pools, and also parses the newer `"All Models"` per-model `bucketId` format
+  - Identifies as the Antigravity Hub client (`User-Agent: antigravity/hub/3.0.0`) and hits `daily-cloudcode-pa.googleapis.com` first, falling back to `cloudcode-pa.googleapis.com` on 403/404/5xx (refs: steipete/CodexBar#4102, decolua/9router#3891)
+  - Models sharing a quota pool and family (identical `remainingFraction`) collapse into one row; deprecated model aliases (`deprecatedModelIds`) and tiered variants (`*-tiered`, `*-tiered-*`) are normalized; `*-disabled` placeholders and unnamed internal entries (`chat_*`, `tab_*`) are skipped
+  - Models unrepresented in `retrieveUserQuotaSummary` are extracted from `fetchAvailableModels` `quotaInfo`; when the summary is blocked the card shows an amber warning with the upstream reason, keeps Claude + GPT buckets from the legacy view, and marks Gemini as *quota unavailable* instead of a false 0%
+  - A pool that hit its 5-hour limit shows as **100% — limit hit** with reset countdown; models with no quota data yet are grouped into a grey *no quota data* row
+  - Plan/tier badge (e.g. `g1-pro-tier`) via `loadCodeAssist`; auto-refreshes the OAuth token on 401 (read-only; never writes back to the token file)
+  - Override API base URL with `ANTIGRAVITY_BASE_URL` (default: `https://daily-cloudcode-pa.googleapis.com` first, fallback `https://cloudcode-pa.googleapis.com`)
 
 ### Muse Code (Meta)
 
@@ -140,7 +139,8 @@ Defaults in code:
 - `CLAUDE_CRED_FILE`: `$HOME/.claude/.credentials.json`
 - `CLAUDE_SWAP_BIN`: `claude-swap` executable path (auto-detected under `$HOME/.local/bin` or `PATH`; empty disables it)
 - `CODEX_AUTH_FILE`: `$HOME/.codex/auth.json`
-- `ANTIGRAVITY_TOKEN_FILE`: `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`
+- `AGY_BIN`: `agy` executable path for Antigravity CLI polling (auto-detected under `$HOME/.local/bin` or `PATH`; empty disables it and forces HTTP fallback)
+- `ANTIGRAVITY_TOKEN_FILE`: `$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified` (falls back to `antigravity-oauth-token` when missing)
 - `MUSE_AUTH_PATH`: `$HOME/.config/muse/auth.json` (`$XDG_CONFIG_HOME/muse/auth.json` when set)
 
 ---
@@ -254,7 +254,7 @@ Array of snapshots, each containing trimmed provider usage points for sparkline 
 - Codex: JSON file with:
   - `tokens.access_token`
   - `tokens.refresh_token` (used when access token expires, unless `CODEX_DISABLE_REFRESH=1`)
-- Antigravity: JSON file with `token.access_token` / `token.refresh_token` (path from `ANTIGRAVITY_TOKEN_FILE`; created by `agy` login)
+- Antigravity: `agy` CLI (`agy usage --json`) for primary live polling; HTTP fallback reads JSON file with `token.access_token` / `token.refresh_token` (`ANTIGRAVITY_TOKEN_FILE`, default `antigravity-oauth-token-unified` with fallback to `antigravity-oauth-token`)
 - Muse Code: JSON file with `providers.meta.access_token` (path from `MUSE_AUTH_PATH`; created by `muse login`). `LLM_...` dashboard keys and `LLM|...` inference keys cannot read this quota (401) — must be the `dca:...` OAuth token.
 
 Never commit these credential files.

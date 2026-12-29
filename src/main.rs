@@ -73,6 +73,7 @@ struct Cfg {
     claude_swap_bin: Option<PathBuf>,
     codex_auth_file: PathBuf,
     antigravity_token_file: PathBuf,
+    agy_bin: Option<PathBuf>,
     muse_auth_file: PathBuf,
     claude_mode_file: PathBuf,
     listen: String,
@@ -141,25 +142,33 @@ fn claude_creds_from_env(home: &str) -> (Vec<ClaudeCred>, Option<PathBuf>) {
     )
 }
 
-fn find_claude_swap(home: &str) -> Option<PathBuf> {
-    if let Ok(bin) = env::var("CLAUDE_SWAP_BIN") {
+fn find_bin_in_path(home: &str, env_var: &str, name: &str) -> Option<PathBuf> {
+    if let Ok(bin) = env::var(env_var) {
         let bin = bin.trim();
-        // Explicitly empty disables claude-swap discovery.
+        // Explicitly empty disables discovery.
         return (!bin.is_empty()).then(|| PathBuf::from(bin));
     }
-    let local = PathBuf::from(format!("{home}/.local/bin/claude-swap"));
+    let local = PathBuf::from(format!("{home}/.local/bin/{name}"));
     if local.is_file() {
         return Some(local);
     }
     if let Some(paths) = env::var_os("PATH") {
         for dir in env::split_paths(&paths) {
-            let candidate = dir.join("claude-swap");
+            let candidate = dir.join(name);
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+fn find_claude_swap(home: &str) -> Option<PathBuf> {
+    find_bin_in_path(home, "CLAUDE_SWAP_BIN", "claude-swap")
+}
+
+fn find_agy(home: &str) -> Option<PathBuf> {
+    find_bin_in_path(home, "AGY_BIN", "agy")
 }
 
 impl Cfg {
@@ -176,10 +185,20 @@ impl Cfg {
             codex_auth_file: PathBuf::from(
                 env::var("CODEX_AUTH_FILE").unwrap_or_else(|_| format!("{home}/.codex/auth.json")),
             ),
-            antigravity_token_file: PathBuf::from(
-                env::var("ANTIGRAVITY_TOKEN_FILE")
-                    .unwrap_or_else(|_| format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token")),
-            ),
+            antigravity_token_file: {
+                if let Ok(p) = env::var("ANTIGRAVITY_TOKEN_FILE") {
+                    PathBuf::from(p)
+                } else {
+                    let unified =
+                        PathBuf::from(format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token-unified"));
+                    if unified.exists() {
+                        unified
+                    } else {
+                        PathBuf::from(format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token"))
+                    }
+                }
+            },
+            agy_bin: find_agy(&home),
             muse_auth_file: {
                 if let Ok(p) = env::var("MUSE_AUTH_PATH") {
                     PathBuf::from(p)
@@ -1369,7 +1388,351 @@ fn ag_normalize_model_id(name: &str, info: &Value) -> Option<String> {
     )
 }
 
+fn ag_summary_limits(
+    qv: &Value,
+    gemini_models: &[String],
+    claude_gpt_models: &[String],
+    other_models: &[String],
+    quota_legacy: bool,
+    canonical: &dyn Fn(&str) -> String,
+) -> (Vec<Value>, bool) {
+    let mut limits: Vec<Value> = Vec::new();
+    let mut gemini_summary = false;
+
+    let Some(groups) = qv.get("groups").and_then(|g| g.as_array()) else {
+        return (limits, gemini_summary);
+    };
+
+    let mut sorted_groups = groups.clone();
+    sorted_groups.sort_by_key(|g| {
+        let name = g
+            .get("displayName")
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if name.contains("gemini") {
+            0
+        } else if name.contains("claude") || name.contains("gpt") {
+            1
+        } else {
+            2
+        }
+    });
+
+    for group in sorted_groups {
+        let gname = group.get("displayName").and_then(|d| d.as_str()).unwrap_or("");
+        let gname_lower = gname.to_lowercase();
+        let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) else {
+            continue;
+        };
+
+        let is_named_family_group =
+            gname_lower.contains("gemini") || gname_lower.contains("claude") || gname_lower.contains("gpt");
+        let has_model_bucket_ids = buckets
+            .iter()
+            .any(|b| b.get("bucketId").and_then(|id| id.as_str()).is_some_and(|s| !s.is_empty()));
+
+        if !is_named_family_group && has_model_bucket_ids {
+            // Newer retrieveUserQuotaSummary format: a single "All Models" group
+            // containing per-model buckets keyed by `bucketId` (no group-level family).
+            let mut grouped: std::collections::BTreeMap<
+                (&'static str, Option<u64>, &'static str, Option<i64>),
+                Vec<String>,
+            > = std::collections::BTreeMap::new();
+
+            for b in buckets {
+                let Some(raw_id) = b.get("bucketId").and_then(|id| id.as_str()).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let cname = canonical(raw_id);
+                let fam = ag_pool_family(&cname);
+                if fam == "gemini" && quota_legacy {
+                    continue;
+                }
+
+                let rem_key = b
+                    .get("remainingFraction")
+                    .and_then(|f| f.as_f64())
+                    .map(f64::to_bits);
+                let reset = b
+                    .get("resetTime")
+                    .and_then(|t| t.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp());
+                let win_label = match b.get("window").and_then(|w| w.as_str()).unwrap_or("") {
+                    "5h" => "5-hour",
+                    "weekly" => "Weekly",
+                    _ => reset.map_or("", ag_reset_window),
+                };
+
+                let entry = grouped.entry((fam, rem_key, win_label, reset)).or_default();
+                if !entry.contains(&cname) {
+                    entry.push(cname);
+                }
+            }
+
+            let mut rows: Vec<(u8, f64, Value)> = grouped
+                .into_iter()
+                .map(|((fam, rem_key, win_label, reset), mut names)| {
+                    names.sort();
+                    let mut fams: Vec<&str> = names.iter().map(|n| model_family(n)).collect();
+                    fams.sort();
+                    fams.dedup();
+                    let fam_label = match fams.as_slice() {
+                        [f] => (*f).to_string(),
+                        fs => fs.join(" + "),
+                    };
+                    let base_label = if win_label.is_empty() {
+                        fam_label
+                    } else {
+                        format!("{fam_label} ({win_label})")
+                    };
+                    let label = if names.len() > 1 {
+                        format!("{base_label} pool ×{}", names.len())
+                    } else {
+                        base_label
+                    };
+                    let (pct, rem_pct) = match rem_key.map(f64::from_bits) {
+                        Some(rem) => {
+                            let p = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
+                            (p, (100.0 - p).max(0.0))
+                        }
+                        None => (100.0, 0.0),
+                    };
+                    let win_secs = match win_label {
+                        "5-hour" => Some(18000),
+                        "Weekly" => Some(604800),
+                        _ => None,
+                    };
+                    if fam == "gemini" {
+                        gemini_summary = true;
+                    }
+                    let fam_order = match fam {
+                        "gemini" => 0,
+                        "3p" => 1,
+                        _ => 2,
+                    };
+                    (
+                        fam_order,
+                        pct,
+                        json!({
+                            "label": label,
+                            "models": names,
+                            "used_percent": pct,
+                            "remaining_percent": rem_pct,
+                            "resets_at": reset.map(|r| r as f64),
+                            "window_seconds": win_secs,
+                        }),
+                    )
+                })
+                .collect();
+
+            rows.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            limits.extend(rows.into_iter().map(|(_, _, v)| v));
+            continue;
+        }
+
+        let is_gemini = gname_lower.contains("gemini");
+        if is_gemini && quota_legacy {
+            continue;
+        }
+
+        let (fam, gmodels) = if is_gemini {
+            ("Gemini", gemini_models)
+        } else if gname_lower.contains("claude") || gname_lower.contains("gpt") {
+            ("Claude + GPT", claude_gpt_models)
+        } else {
+            (gname, other_models)
+        };
+        if gmodels.is_empty() {
+            continue;
+        }
+
+        let mut sorted_buckets = buckets.clone();
+        sorted_buckets.sort_by_key(|b| {
+            let w = b.get("window").and_then(|w| w.as_str()).unwrap_or("");
+            match w {
+                "5h" => 0,
+                "weekly" => 1,
+                _ => 2,
+            }
+        });
+
+        for b in sorted_buckets {
+            let window = b.get("window").and_then(|w| w.as_str()).unwrap_or("");
+            let (win_label, win_secs) = match window {
+                "5h" => ("5-hour", Some(18000)),
+                "weekly" => ("Weekly", Some(604800)),
+                _ => (window, None),
+            };
+
+            let label = if gmodels.len() > 1 {
+                format!("{fam} ({win_label}) pool ×{}", gmodels.len())
+            } else {
+                format!("{fam} ({win_label})")
+            };
+
+            let rem_opt = b.get("remainingFraction").and_then(|f| f.as_f64());
+            let (pct, rem_pct) = match rem_opt {
+                Some(rem) => {
+                    let p = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
+                    (p, (100.0 - p).max(0.0))
+                }
+                None => (100.0, 0.0),
+            };
+
+            let resets_at = b
+                .get("resetTime")
+                .and_then(|t| t.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp() as f64);
+
+            limits.push(json!({
+                "label": label,
+                "models": gmodels,
+                "used_percent": pct,
+                "remaining_percent": rem_pct,
+                "resets_at": resets_at,
+                "window_seconds": win_secs,
+            }));
+            if is_gemini {
+                gemini_summary = true;
+            }
+        }
+    }
+
+    (limits, gemini_summary)
+}
+
+fn ag_parse_cli_usage(v: &Value) -> Result<Value, String> {
+    if v.get("status").and_then(|s| s.as_str()) != Some("SUCCESS") {
+        let msg = v
+            .get("error")
+            .or_else(|| v.get("response"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("unexpected status");
+        return Err(format!("agy usage failed: {msg}"));
+    }
+    let groups = v
+        .pointer("/command/data/groups")
+        .and_then(|g| g.as_array())
+        .ok_or_else(|| "agy usage missing command.data.groups".to_string())?;
+
+    let mut limits = Vec::new();
+    for g in groups {
+        let raw_name = g.get("name").and_then(|n| n.as_str()).unwrap_or("").trim();
+        let fam = raw_name
+            .strip_suffix(" Models")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_name);
+        let models: Vec<String> = g
+            .get("description")
+            .and_then(|d| d.as_str())
+            .and_then(|d| d.strip_prefix("Models within this group:"))
+            .map(|list| {
+                list.split(',')
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let Some(buckets) = g.get("buckets").and_then(|b| b.as_array()) else {
+            continue;
+        };
+        for b in buckets {
+            let window = b.get("window").and_then(|w| w.as_str()).unwrap_or("");
+            let (win_label, win_secs) = match window {
+                "5h" => ("5-hour", Some(18000)),
+                "weekly" => ("Weekly", Some(604800)),
+                "" => (
+                    b.get("name").and_then(|n| n.as_str()).unwrap_or("Limit"),
+                    None,
+                ),
+                other => (other, None),
+            };
+            let label = if fam.is_empty() {
+                win_label.to_string()
+            } else {
+                format!("{fam} ({win_label})")
+            };
+            let rem_opt = b.get("remaining_fraction").and_then(|f| f.as_f64());
+            let (pct, rem_pct) = match rem_opt {
+                Some(rem) => {
+                    let p = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
+                    (p, (100.0 - p).max(0.0))
+                }
+                None => (100.0, 0.0),
+            };
+            let resets_at = b
+                .get("reset_time")
+                .and_then(|t| t.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp() as f64);
+
+            limits.push(json!({
+                "label": label,
+                "models": models,
+                "used_percent": pct,
+                "remaining_percent": rem_pct,
+                "resets_at": resets_at,
+                "window_seconds": win_secs,
+            }));
+        }
+    }
+
+    if limits.is_empty() {
+        return Err("agy usage returned no quota buckets".to_string());
+    }
+    Ok(json!({
+        "provider": "antigravity",
+        "source": "agy",
+        "status": "ok",
+        "plan": Value::Null,
+        "limits": limits,
+    }))
+}
+
+async fn collect_antigravity_cli(bin: &Path) -> Result<Value, String> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new(bin)
+            .args(["usage", "--json"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "agy usage timed out after 20s".to_string())?
+    .map_err(|e| format!("spawn agy: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let snippet: String = stderr.trim().chars().take(200).collect();
+        return Err(format!("agy usage failed: {snippet}"));
+    }
+    let v: Value =
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("parse agy usage json: {e}"))?;
+    ag_parse_cli_usage(&v)
+}
+
 async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
+    // Prefer the official `agy usage --json` subcommand when available and no
+    // explicit API base URL override is configured: it matches the CLI's live
+    // quota pool and plan-specific windows (e.g. Starter weekly-only quota).
+    if std::env::var_os("ANTIGRAVITY_BASE_URL").is_none() {
+        if let Some(bin) = cfg.agy_bin.as_deref() {
+            match collect_antigravity_cli(bin).await {
+                Ok(val) => return val,
+                Err(e) => eprintln!("antigravity cli fallback: {e}"),
+            }
+        }
+    }
+
     let err = |e: String| json!({"provider":"antigravity","status":"error","error":e});
     let raw = match read_file(&cfg.antigravity_token_file) {
         Ok(r) => r,
@@ -1499,103 +1862,23 @@ async fn collect_antigravity(cfg: &Cfg, client: &reqwest::Client) -> Value {
     claude_gpt_models.sort();
     other_models.sort();
 
-    let mut limits: Vec<Value> = Vec::new();
-    let mut gemini_summary = false;
-
     // Prefer retrieveUserQuotaSummary: provides per-window 5h and weekly quota
-    // buckets. A blocked Hub view (e.g. 403 VALIDATION_REQUIRED) falls back to
-    // the legacy view for the 3p buckets; its Gemini pool is stale and ignored.
+    // buckets (or an "All Models" group of per-model `bucketId` entries). A
+    // blocked Hub view (e.g. 403 VALIDATION_REQUIRED) falls back to the legacy
+    // view for the 3p buckets; its Gemini pool is stale and ignored.
     let (quota, quota_err, quota_legacy) =
         ag_quota_summary(client, &token, project.as_deref()).await;
-    if let Some(qv) = quota {
-        if let Some(groups) = qv.get("groups").and_then(|g| g.as_array()) {
-            let mut sorted_groups = groups.clone();
-            sorted_groups.sort_by_key(|g| {
-                let name = g.get("displayName").and_then(|d| d.as_str()).unwrap_or("").to_lowercase();
-                if name.contains("gemini") {
-                    0
-                } else if name.contains("claude") || name.contains("gpt") {
-                    1
-                } else {
-                    2
-                }
-            });
-
-            for group in sorted_groups {
-                let gname = group.get("displayName").and_then(|d| d.as_str()).unwrap_or("");
-                let gname_lower = gname.to_lowercase();
-                let is_gemini = gname_lower.contains("gemini");
-                if is_gemini && quota_legacy {
-                    continue;
-                }
-
-                let (fam, gmodels) = if is_gemini {
-                    ("Gemini", &gemini_models)
-                } else if gname_lower.contains("claude") || gname_lower.contains("gpt") {
-                    ("Claude + GPT", &claude_gpt_models)
-                } else {
-                    (gname, &other_models)
-                };
-                if gmodels.is_empty() {
-                    continue;
-                }
-
-                if let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) {
-                    let mut sorted_buckets = buckets.clone();
-                    sorted_buckets.sort_by_key(|b| {
-                        let w = b.get("window").and_then(|w| w.as_str()).unwrap_or("");
-                        match w {
-                            "5h" => 0,
-                            "weekly" => 1,
-                            _ => 2,
-                        }
-                    });
-
-                    for b in sorted_buckets {
-                        let window = b.get("window").and_then(|w| w.as_str()).unwrap_or("");
-                        let (win_label, win_secs) = match window {
-                            "5h" => ("5-hour", Some(18000)),
-                            "weekly" => ("Weekly", Some(604800)),
-                            _ => (window, None),
-                        };
-
-                        let label = if gmodels.len() > 1 {
-                            format!("{fam} ({win_label}) pool ×{}", gmodels.len())
-                        } else {
-                            format!("{fam} ({win_label})")
-                        };
-
-                        let rem_opt = b.get("remainingFraction").and_then(|f| f.as_f64());
-                        let (pct, rem_pct) = match rem_opt {
-                            Some(rem) => {
-                                let p = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
-                                (p, (100.0 - p).max(0.0))
-                            }
-                            None => (100.0, 0.0),
-                        };
-
-                        let resets_at = b
-                            .get("resetTime")
-                            .and_then(|t| t.as_str())
-                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                            .map(|dt| dt.timestamp() as f64);
-
-                        limits.push(json!({
-                            "label": label,
-                            "models": gmodels,
-                            "used_percent": pct,
-                            "remaining_percent": rem_pct,
-                            "resets_at": resets_at,
-                            "window_seconds": win_secs,
-                        }));
-                        if is_gemini {
-                            gemini_summary = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let (mut limits, gemini_summary) = match &quota {
+        Some(qv) => ag_summary_limits(
+            qv,
+            &gemini_models,
+            &claude_gpt_models,
+            &other_models,
+            quota_legacy,
+            &canonical,
+        ),
+        None => (Vec::new(), false),
+    };
 
     // Collect models covered by retrieveUserQuotaSummary
     let covered_models: std::collections::HashSet<String> = limits
@@ -2242,5 +2525,101 @@ mod tests {
             "Verify your account to continue."
         );
         assert_eq!(ag_error_message("plain body"), "plain body");
+    }
+
+    #[test]
+    fn antigravity_parses_all_models_quota_summary() {
+        let qv = json!({
+            "groups": [{
+                "displayName": "All Models",
+                "buckets": [
+                    {"bucketId": "gemini-4-hydrogen-high", "remainingFraction": 1.0},
+                    {"bucketId": "gemini-4-neon-high", "remainingFraction": 0.75},
+                    {"bucketId": "claude-opus-5-5-high", "remainingFraction": 1.0},
+                    {"bucketId": "claude-sonnet-5-5-high", "remainingFraction": 1.0}
+                ]
+            }]
+        });
+        let identity = |s: &str| s.to_string();
+        let (limits, gemini_summary) = ag_summary_limits(&qv, &[], &[], &[], false, &identity);
+        assert!(gemini_summary);
+        assert_eq!(limits.len(), 3);
+        assert_eq!(limits[0]["label"], "Gemini");
+        assert_eq!(limits[0]["used_percent"], 25.0);
+        assert_eq!(limits[0]["remaining_percent"], 75.0);
+        assert_eq!(limits[1]["label"], "Gemini");
+        assert_eq!(limits[1]["used_percent"], 0.0);
+        assert_eq!(limits[2]["label"], "Claude pool ×2");
+        assert_eq!(limits[2]["used_percent"], 0.0);
+
+        let (legacy_limits, legacy_gemini) = ag_summary_limits(&qv, &[], &[], &[], true, &identity);
+        assert!(!legacy_gemini);
+        assert_eq!(legacy_limits.len(), 1);
+        assert_eq!(legacy_limits[0]["label"], "Claude pool ×2");
+    }
+
+    #[test]
+    fn antigravity_keeps_legacy_family_group_summary() {
+        let qv = json!({
+            "groups": [
+                {
+                    "displayName": "Gemini",
+                    "buckets": [
+                        {"window": "5h", "remainingFraction": 0.5}
+                    ]
+                },
+                {
+                    "displayName": "Claude + GPT",
+                    "buckets": [
+                        {"window": "weekly", "remainingFraction": 0.8}
+                    ]
+                }
+            ]
+        });
+        let gemini = vec!["gemini-4-hydrogen-high".to_string()];
+        let cp = vec!["claude-opus-5-5-high".to_string()];
+        let identity = |s: &str| s.to_string();
+        let (limits, gemini_summary) = ag_summary_limits(&qv, &gemini, &cp, &[], false, &identity);
+        assert!(gemini_summary);
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0]["label"], "Gemini (5-hour)");
+        assert_eq!(limits[0]["used_percent"], 50.0);
+        assert_eq!(limits[1]["label"], "Claude + GPT (Weekly)");
+        assert!((limits[1]["used_percent"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn antigravity_parses_agy_usage_json() {
+        let v = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "description": "Models within this group: Gemini Helium, Gemini Hydrogen",
+                        "buckets": [{
+                            "id": "gemini-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 0.8404904007911682,
+                            "reset_time": "2027-01-05T04:14:12Z"
+                        }]
+                    }]
+                }
+            }
+        });
+        let out = ag_parse_cli_usage(&v).unwrap();
+        assert_eq!(out["provider"], "antigravity");
+        assert_eq!(out["source"], "agy");
+        assert_eq!(out["status"], "ok");
+        let limits = out["limits"].as_array().unwrap();
+        assert_eq!(limits.len(), 1);
+        assert_eq!(limits[0]["label"], "Gemini (Weekly)");
+        assert_eq!(limits[0]["window_seconds"], 604800);
+        assert_eq!(limits[0]["models"], json!(["Gemini Helium", "Gemini Hydrogen"]));
+        assert!((limits[0]["remaining_percent"].as_f64().unwrap() - 84.04904007911682).abs() < 1e-6);
+        assert!((limits[0]["used_percent"].as_f64().unwrap() - 15.95095992088318).abs() < 1e-6);
+        assert!(limits[0]["resets_at"].as_f64().is_some());
     }
 }

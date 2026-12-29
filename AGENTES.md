@@ -32,7 +32,8 @@ Set these before running.
 - `CLAUDE_CRED_FILE` (default `$HOME/.claude/.credentials.json`; direct-mode credential override)
 - `CLAUDE_SWAP_BIN` (optional; path to `claude-swap`; auto-detected under `$HOME/.local/bin` or `PATH`; empty disables it)
 - `CODEX_AUTH_FILE` (default `$HOME/.codex/auth.json`)
-- `ANTIGRAVITY_TOKEN_FILE` (default `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`)
+- `AGY_BIN` (optional; path to `agy`; auto-detected under `$HOME/.local/bin` or `PATH`; empty disables CLI polling and forces HTTP fallback)
+- `ANTIGRAVITY_TOKEN_FILE` (default `$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified`, falls back to `antigravity-oauth-token`)
 - `ANTIGRAVITY_BASE_URL` (optional; default tries `https://daily-cloudcode-pa.googleapis.com` first with fallback to `https://cloudcode-pa.googleapis.com`; setting this env pins one base URL)
 - `MUSE_AUTH_PATH` (default `$HOME/.config/muse/auth.json`, `$XDG_CONFIG_HOME/muse/auth.json` when `XDG_CONFIG_HOME` is set)
 - `AIDASH_LISTEN` (default `0.0.0.0:8000`)
@@ -79,8 +80,11 @@ Set these before running.
   - `remaining_percent`
   - optional `resets_at`
 - Codex limit `label` reflects the real window duration from `window_seconds` (`5-hour`, `Weekly`); unrecognized durations fall back to the API's raw `primary`/`secondary` names, so window reshuffles upstream cannot produce a wrong label.
+- Antigravity:
+  - primary source is `agy usage --json` (20s timeout, zero LLM tokens used) when `agy` is available and `ANTIGRAVITY_BASE_URL` is unset; adds `"source": "agy"` to the provider object
+  - HTTP fallback reads `antigravity-oauth-token-unified` (or legacy `antigravity-oauth-token`) and supports both the legacy family-grouped `5h`/`weekly` summary format and the newer `"All Models"` per-model `bucketId` format
 - Antigravity limit objects additionally carry:
-  - `models`: list of model IDs in the quota pool
+  - `models`: list of model names/IDs in the quota pool
   - rows with `"unknown": true` and `used_percent: null` mean the API returned no quota info or the quota summary was blocked (e.g. account verification); `warning` on the provider carries the reason
   - a row labeled `... — limit hit` means the pool is exhausted (5h window)
   - `retrieveUserQuotaSummary` is called with the account's `cloudaicompanionProject` (from `loadCodeAssist`) in the body; without it free-tier accounts get `403 SUBSCRIPTION_REQUIRED`. The `quotaInfo` in `fetchAvailableModels` is not a live source for free-tier (pinned at 100% remaining)

@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5.1] - 2026-12-29
+
+### Fixed
+
+- **Antigravity unified OAuth token path** — the `agy` CLI now stores credentials at `~/.gemini/antigravity-cli/antigravity-oauth-token-unified` instead of `antigravity-oauth-token`. When `ANTIGRAVITY_TOKEN_FILE` is unset, aidash now prefers `antigravity-oauth-token-unified` and falls back to `antigravity-oauth-token`.
+- **Antigravity live quota via `agy usage --json`** — on Starter/free-tier accounts, direct Cloud Code HTTP calls no longer expose the live weekly quota (`loadCodeAssist` with `FULL_ELIGIBILITY_CHECK` returns no project/tier, and `retrieveUserQuotaSummary` returns a single `All Models` group with every bucket pinned at `remainingFraction: 1`). aidash now prefers the official `agy usage --json` subcommand (20s timeout, zero LLM tokens used) and falls back to the direct HTTP collector if `agy` is unavailable, fails, or `ANTIGRAVITY_BASE_URL` is set.
+- **Antigravity `All Models` summary format** — the HTTP fallback now parses the newer `retrieveUserQuotaSummary` `"All Models"` group (per-model `bucketId` entries) while preserving compatibility with the legacy family-grouped `5h`/`weekly` format.
+
+### Added
+
+- `AGY_BIN` environment variable to specify the `agy` executable path (auto-detected under `$HOME/.local/bin` or `PATH`; set empty to disable CLI polling and force the HTTP collector). Forwarded by `ctl.sh`.
+
 ## [1.5.0] - 2026-12-04
 
 ### Fixed
